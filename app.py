@@ -4,6 +4,7 @@ Flask backend for the Osprey Institutional tab.
 
 Endpoints:
   GET  /api/health                                   — health check
+  GET  /api/version                                  — deploy check (commit SHA + process start; public, no-store)
   GET  /api/stats                                    — cache status
   GET  /api/results?universe=portfolio&days=90       — cached filings
   POST /api/scan  {"universe":"portfolio","days":90} — trigger async re-scan
@@ -55,7 +56,7 @@ _VALID_TOKEN = _make_token(_OSPREY_PASSWORD)
 def check_auth():
     if request.method == "OPTIONS":
         return None
-    if request.path in ("/api/health", "/api/db-check", "/api/reset-baseline", "/api/verify-ciks", "/api/test-institution", "/api/stats"):
+    if request.path in ("/api/health", "/api/version", "/api/db-check", "/api/reset-baseline", "/api/verify-ciks", "/api/test-institution", "/api/stats"):
         return None
     if request.path.startswith("/api/"):
         auth = request.headers.get("Authorization", "")
@@ -136,6 +137,22 @@ def _run_backfill():
 
 
 # ── API routes ────────────────────────────────────────────────────────────────
+
+# Set once at import: on Render a deploy starts a fresh process, so this is the deploy (or restart) time.
+_STARTED_AT = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+@app.route("/api/version")
+def version():
+    """Public deploy check: which commit is live and when this process started. No other data."""
+    resp = jsonify({
+        "service":    "inst-scanner",
+        "commit":     os.environ.get("RENDER_GIT_COMMIT") or "unknown",   # set by Render on every git deploy
+        "started_at": _STARTED_AT,
+    })
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
 
 @app.route("/api/health")
 def health():
