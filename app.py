@@ -52,11 +52,17 @@ def _make_token(password: str) -> str:
 
 _VALID_TOKEN = _make_token(_OSPREY_PASSWORD)
 
+# Every /api/ route needs the Osprey login token except these (tests/auth_routes_test.py enforces it).
+# /api/version: deploy check (commit SHA + start time only). /api/stats: cache status; the page sends the token anyway.
+# The old debug routes (db-check, reset-baseline, verify-ciks, test-institution) need the token since insider-scanner #44.
+PUBLIC_PATHS = frozenset({"/api/health", "/api/version", "/api/stats"})
+
+
 @app.before_request
 def check_auth():
     if request.method == "OPTIONS":
         return None
-    if request.path in ("/api/health", "/api/version", "/api/db-check", "/api/reset-baseline", "/api/verify-ciks", "/api/test-institution", "/api/stats"):
+    if request.path in PUBLIC_PATHS:
         return None
     if request.path.startswith("/api/"):
         auth = request.headers.get("Authorization", "")
