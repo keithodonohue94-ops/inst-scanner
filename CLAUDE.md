@@ -13,6 +13,8 @@ bypasses the CDN. Backs the Institutional Activity tab and the Radar's instituti
 - `holdings.py` — the full-portfolio 13F store: every tracked manager's whole 13F per quarter (`inst_filings`,
   `inst_positions`), CUSIP↔ticker map (`ticker_cusip`), quarter-over-quarter changes, manager tiers, corporate actions
   (splits, CUSIP changes, merger flag, filings reported in thousands). `GET /api/holdings` is what the tab and Radar read.
+  It has its own SEC getter (`sec_get`) and uses `FMP_API_KEY` (FMP profile) for the CUSIP map — that key is shared
+  with the other two services under FMP's 750 calls/min limit.
 - `scanner.py` — the older per-universe EDGAR scan (`/api/results`, `/api/scan`, `/api/poll`, backfills). SEC requests
   go through `_sec_get` with `SEC_USER_AGENT` and a 0.5 s delay.
 - `db.py` — Postgres (osprey-db via `DATABASE_URL`) for the scan cache and custom universes; no DB when it's unset.
