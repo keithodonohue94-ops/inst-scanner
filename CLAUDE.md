@@ -1,0 +1,45 @@
+# inst-scanner — agent notes
+
+> **Read the charter first:** `OSPREY_GOALS.md` in keithodonohue94-ops/insider-scanner. It sets the goals and standing
+> rules for all three Osprey services and wins over anything here. The full system map (services, tabs, Radar, Brief,
+> archive, plans and limits) is insider-scanner's `CLAUDE.md`. The backlog lives in insider-scanner GitHub issues.
+> This file is a map of the code, not a plan — check claims against the code before relying on them.
+
+## What this service is
+Flask app (`app.py`, gunicorn with 2 workers) on Render as **inst-scanner**, custom domain `inst.ospreysignals.com`
+(behind Cloudflare). osprey.html calls it on `https://inst-scanner-z39e.onrender.com` directly, so browser traffic
+bypasses the CDN. Backs the Institutional Activity tab and the Radar's institutional (13F) source.
+
+- `holdings.py` — the full-portfolio 13F store: every tracked manager's whole 13F per quarter (`inst_filings`,
+  `inst_positions`), CUSIP↔ticker map (`ticker_cusip`), quarter-over-quarter changes, manager tiers, corporate actions
+  (splits, CUSIP changes, merger flag, filings reported in thousands). `GET /api/holdings` is what the tab and Radar read.
+  It has its own SEC getter (`sec_get`) and uses `FMP_API_KEY` (FMP profile) for the CUSIP map — that key is shared
+  with the other two services under FMP's 750 calls/min limit.
+- `scanner.py` — the older per-universe EDGAR scan (`/api/results`, `/api/scan`, `/api/poll`, backfills). SEC requests
+  go through `_sec_get` with `SEC_USER_AGENT` and a 0.5 s delay.
+- `db.py` — Postgres (osprey-db via `DATABASE_URL`) for the scan cache and custom universes; no DB when it's unset.
+  `holdings.py` falls back to SQLite at `INST_SQLITE_PATH` for local runs and tests.
+
+## Startup and scheduled jobs
+- `_startup()` runs lazily on the first request in each worker: DB init, custom universes, 13F tables (an empty store
+  starts the first ingest in a thread), then APScheduler (UTC).
+- `daily_13f_ingest`: **10:00 and 23:00 UTC** (5–6am and 6–7pm ET). Only new filings are downloaded; an advisory lock
+  stops the second worker running it twice. Merging to main redeploys and kills a running ingest, so avoid merging in
+  the hour after those times as well as the windows in the builder's prompt.
+
+## Auth
+- `check_auth` (before_request) needs the Osprey login token on every `/api/*` route except `PUBLIC_PATHS`
+  (`/api/health`, `/api/version`, `/api/stats`); `tests/auth_routes_test.py` enforces it. The old debug routes
+  (`db-check`, `reset-baseline` — a POST that deletes rows —, `verify-ciks`, `test-institution`) need the token since
+  insider-scanner #44. Don't add to the public list without a reason in the PR.
+- Secrets (`OSPREY_PASSWORD`, `OSPREY_SECRET`, `DATABASE_URL`, `FMP_API_KEY`, `SEC_USER_AGENT`) live in Render env vars
+  (env group "Osprey") only. The read-only agent key (#33) is not implemented here yet.
+
+## Deploy check
+- `GET /api/version` (public, `no-store`) returns `{service, commit, started_at}`: `commit` = Render's
+  `RENDER_GIT_COMMIT`, `started_at` = process start of the worker that answered (deploy or restart).
+- `GET /api/health` returns `{status, timestamp, db}`.
+
+## Tests
+Run each file directly: `python tests/<file>.py` for every file in `tests/` (offline, temp SQLite).
+There is no CI workflow in this repo yet (insider-scanner and fund-scanner have one).
