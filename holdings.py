@@ -32,11 +32,21 @@ from datetime import datetime, timezone
 
 import requests
 
+import fmp_meter
+
 logger = logging.getLogger(__name__)
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 FMP_API_KEY = os.getenv("FMP_API_KEY", "")
 FMP_STABLE = "https://financialmodelingprep.com/stable"
+
+# FMP throttle for this app (insider-scanner #29). The key is shared with insider-scanner and fund-scanner (300/min
+# each by default) under FMP's 750/min, so inst-scanner takes 120/min: ≈720 in all. Its own env name, because the
+# Render env group "Osprey" is shared and FMP_RATE_PER_MIN there would change all three apps.
+try:
+    fmp_meter.RATE_PER_MIN = max(0.0, float(os.getenv("INST_FMP_RATE_PER_MIN", "120") or 120))
+except ValueError:
+    fmp_meter.RATE_PER_MIN = 120.0
 SQLITE_PATH = os.getenv("INST_SQLITE_PATH", "/tmp/inst_holdings.db")   # local/dev only
 
 _USE_PG = False
@@ -131,14 +141,40 @@ def init_tables():
 
 # ── tracked tickers (what the API returns) ────────────────────────────────────
 def _fmp(endpoint: str, params: dict):
+    """One FMP GET through fmp_meter (counted by job/route, throttled, 429 back-off + retries). None = failed
+    (non-200 after retries, network error, bad JSON): callers must retry next run, not store an empty answer."""
     if not FMP_API_KEY:
         return None
     try:
-        r = requests.get(f"{FMP_STABLE}/{endpoint}", params={**params, "apikey": FMP_API_KEY}, timeout=20)
-        return r.json() if r.status_code == 200 else None
-    except Exception as e:
-        logger.warning("FMP %s: %s", endpoint, e)
+        r = fmp_meter.get(requests.get, f"{FMP_STABLE}/{endpoint}", {**params, "apikey": FMP_API_KEY}, timeout=20)
+        if r.status_code != 200:
+            return None
+        data = r.json()
+        if isinstance(data, dict) and data.get("Error Message"):     # FMP's error body on a 200
+            logger.warning("FMP %s: error message in reply", endpoint)
+            return None
+        return data
+    except Exception as e:                     # requests' text holds the URL incl. apikey: log the type only
+        logger.warning("FMP %s: %s", endpoint, type(e).__name__)
         return None
+
+
+FMP_MAX_CONSECUTIVE_FAILS = 5                  # a 429 storm / bad key: stop the loop and let the SEC ingest go on
+
+
+_CONSTITUENTS: dict = {}                       # endpoint -> (monotonic time, symbols); index lists change rarely
+_CONSTITUENTS_TTL_S = 24 * 3600
+
+
+def _constituents(ep: str):
+    hit = _CONSTITUENTS.get(ep)
+    if hit and time.monotonic() - hit[0] < _CONSTITUENTS_TTL_S:
+        return hit[1]
+    data = _fmp(ep, {})
+    syms = [r.get("symbol") for r in data if isinstance(r, dict) and r.get("symbol")] if isinstance(data, list) else []
+    if syms:
+        _CONSTITUENTS[ep] = (time.monotonic(), syms)
+    return syms
 
 
 def universe_tickers(base_universes: dict) -> dict:
@@ -153,25 +189,35 @@ def universe_tickers(base_universes: dict) -> dict:
         logger.debug("universes table: %s", e)
     for key, ep in (("sp500", "sp500-constituent"), ("ndx100", "nasdaq-constituent")):
         if not out.get(key):
-            data = _fmp(ep, {})
-            if isinstance(data, list) and data:
-                out[key] = [r.get("symbol") for r in data if r.get("symbol")]
+            syms = _constituents(ep)
+            if syms:
+                out[key] = syms
     return {k: sorted({t.upper() for t in v if t}) for k, v in out.items()}
 
 
-def refresh_cusips(tickers: list[str], max_age_days: int = 90) -> int:
-    """Fill ticker → CUSIP from FMP profiles for tickers we don't have (or are stale)."""
+def refresh_cusips(tickers: list[str], max_age_days: int = 90, empty_max_age_days: int = 7) -> int:
+    """Fill ticker → CUSIP from FMP profiles for tickers we don't have (or are stale). A row with no CUSIP is re-checked
+    after empty_max_age_days (older code stored an empty CUSIP when the FMP call failed)."""
     if not FMP_API_KEY:
         logger.warning("FMP_API_KEY not set — CUSIP mapping unavailable")
         return 0
     with _DB() as d:
-        have = {t: u for t, u in d.q("SELECT ticker, updated_at FROM ticker_cusip").fetchall()}
-    cutoff = datetime.now(timezone.utc).timestamp() - max_age_days * 86400
+        have = {t: (u, c) for t, u, c in d.q("SELECT ticker, updated_at, cusip FROM ticker_cusip").fetchall()}
+    now = datetime.now(timezone.utc).timestamp()
+    cutoff, empty_cutoff = now - max_age_days * 86400, now - empty_max_age_days * 86400
     todo = [t for t in tickers if t not in have or
-            datetime.fromisoformat(have[t]).timestamp() < cutoff]
-    n = 0
+            datetime.fromisoformat(have[t][0]).timestamp() < (cutoff if have[t][1] else empty_cutoff)]
+    n = fails = 0
     for t in todo:
         prof = _fmp("profile", {"symbol": t})
+        if prof is None:                       # FMP failed (429 after retries, timeout): retry next run rather than
+            fails += 1                         # store an empty CUSIP that would stick for max_age_days
+            if fails >= FMP_MAX_CONSECUTIVE_FAILS:
+                logger.warning("CUSIP refresh: %d FMP failures in a row, stopping (%d left for next run)",
+                               fails, len(todo) - todo.index(t) - 1)
+                break
+            continue
+        fails = 0
         p = prof[0] if isinstance(prof, list) and prof else {}
         cusip = (p.get("cusip") or "").strip().upper()
         with _DB() as d:
@@ -181,7 +227,7 @@ def refresh_cusips(tickers: list[str], max_age_days: int = 90) -> int:
                 (t, cusip or None, cusip[:8] or None, p.get("companyName"),
                  datetime.now(timezone.utc).isoformat()))
         n += 1
-        time.sleep(0.12)
+        time.sleep(0.12)                       # floor if the throttle is switched off (INST_FMP_RATE_PER_MIN=0)
     return n
 
 
@@ -195,8 +241,13 @@ def refresh_splits(tickers: list[str], max_age_days: int = 7) -> int:
     cutoff = datetime.now(timezone.utc).timestamp() - max_age_days * 86400
     todo = [t for t in tickers if t not in have or datetime.fromisoformat(have[t]).timestamp() < cutoff]
     n = 0
+    fails = 0
     for t in todo:
         data = _fmp("splits", {"symbol": t})
+        fails = fails + 1 if data is None else 0
+        if fails >= FMP_MAX_CONSECUTIVE_FAILS:
+            logger.warning("split refresh: %d FMP failures in a row, stopping", fails)
+            break
         rows = []
         for x in data if isinstance(data, list) else []:
             try:
