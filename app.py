@@ -205,8 +205,9 @@ def _fmp_summary() -> dict:
     worker counts its own calls; the ingest runs in one of them (advisory lock), so read `pid` with the numbers."""
     try:
         s = fmp_meter.snapshot()
-    except Exception as e:                       # never let the meter break the status route
-        return {"error": str(e)}
+    except Exception:                            # never let the meter break the status route
+        logger.exception("fmp meter snapshot")
+        return {"error": "unavailable"}
     t = s.get("today") or {}
     keep = ("day", "total", "http_429", "retried_ok", "gave_up_after_429", "peak_per_minute", "peak_minute",
             "by_job", "throttle")

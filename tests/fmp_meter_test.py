@@ -76,6 +76,34 @@ with fmp_meter.job("daily_13f_ingest"):
     H.refresh_cusips(["AAA", "BBB", "CCC", "DDD"])
 assert sorted(p["symbol"] for _u, p in calls) == ["BBB", "DDD"], calls
 
+# An empty CUSIP row is re-checked after 7 days (not 90); a fresh one isn't.
+with H._DB() as d:
+    d.q("UPDATE ticker_cusip SET updated_at = %s WHERE ticker = %s", ("2026-01-01T00:00:00+00:00", "CCC"))
+calls.clear()
+script["CCC"] = [R(200, [{"cusip": "111111111"}])]
+H.refresh_cusips(["AAA", "BBB", "CCC", "DDD"])
+assert [p["symbol"] for _u, p in calls] == ["CCC"], calls
+
+# Circuit breaker: 5 failures in a row stop the loop (a 429 storm or bad key must not stall the SEC ingest for hours).
+calls.clear()
+bad = [f"X{i}" for i in range(20)]
+for t in bad:
+    script[t] = [R(500)]
+assert H.refresh_cusips(bad) == 0
+assert len(calls) == 5, len(calls)
+calls.clear()
+H.refresh_splits(bad)
+assert len(calls) == 5, len(calls)
+# An FMP error body on a 200 is a failure, not an empty answer.
+script["ERR"] = [R(200, {"Error Message": "Limit Reach"})]
+assert H._fmp("profile", {"symbol": "ERR"}) is None
+# Index constituents are cached for a day (every /api/holdings asked FMP twice before).
+calls.clear()
+script[None] = [R(200, [{"symbol": "AAPL"}, {"symbol": "MSFT"}])]
+assert H._constituents("sp500-constituent") == ["AAPL", "MSFT"]
+assert H._constituents("sp500-constituent") == ["AAPL", "MSFT"]
+assert len(calls) == 1, calls
+
 # /api/stats: public, carries totals only (no key, no tickers), labelled per route.
 A._started = True
 A.db.load_scan_stats = lambda: []
@@ -83,7 +111,7 @@ c = A.app.test_client()
 r = c.get("/api/stats")
 assert r.status_code == 200, r.status_code
 j = r.get_json()["fmp"]
-assert j["today"]["total"] == 10 and j["rate_per_min"] == 0 and j["pid"] == os.getpid(), j
+assert j["today"]["total"] == 23 and j["rate_per_min"] == 0 and j["pid"] == os.getpid(), j
 assert "by_endpoint" not in j["today"], j
 body = r.get_data(as_text=True)
 assert "testkey-not-real" not in body and "AAA" not in body and "apikey" not in body, body

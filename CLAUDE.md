@@ -18,8 +18,12 @@ bypasses the CDN. Backs the Institutional Activity tab and the Radar's instituti
 - `fmp_meter.py` — the **same file** as in insider-scanner and fund-scanner (change all three; insider-scanner #29).
   Every FMP call goes through `holdings._fmp` → `fmp_meter.get`: counted by job (`daily_13f_ingest`) or route
   (`route:<path>`), 429 back-off + retries. Throttle **120/min** per process (`INST_FMP_RATE_PER_MIN`; the other two
-  apps take 300 each, ≈720 in all). `_fmp` returns None on failure; callers retry next run instead of storing an empty
-  answer. Counts: `GET /api/stats` → `fmp` (totals for the worker that answered, `pid`; no keys or tickers).
+  apps take 300 each, ≈720 in all; each of the 2 workers has its own bucket, but bulk calls only come from the worker
+  holding the ingest lock). `_fmp` returns None on failure (non-200, FMP's "Error Message" body, network error; only the
+  error type is logged, never the URL with the key); callers retry next run instead of storing an empty answer, and
+  stop after 5 failures in a row so a 429 storm can't stall the SEC ingest. Empty-CUSIP rows are re-checked after 7
+  days. S&P 500 / Nasdaq 100 constituents are cached 24 h per worker. Counts: `GET /api/stats` → `fmp` (public like
+  the rest of /api/stats; totals for the worker that answered, `pid`; no keys or tickers).
 - `scanner.py` — the older per-universe EDGAR scan (`/api/results`, `/api/scan`, `/api/poll`, backfills). SEC requests
   go through `_sec_get` with `SEC_USER_AGENT` and a 0.5 s delay.
 - `db.py` — Postgres (osprey-db via `DATABASE_URL`) for the scan cache and custom universes; no DB when it's unset.
