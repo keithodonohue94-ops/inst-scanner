@@ -28,6 +28,7 @@ from scanner import scan_tickers, backfill_prior_holdings, UNIVERSES as _BASE_UN
 import scanner
 import db
 import holdings
+import fmp_meter
 
 # Mutable universe registry — starts from scanner.py defaults, then
 # custom universes loaded from DB (and synced from the frontend) are merged in.
@@ -62,6 +63,7 @@ PUBLIC_PATHS = frozenset({"/api/health", "/api/version", "/api/stats"})
 def check_auth():
     if request.method == "OPTIONS":
         return None
+    fmp_meter.set_thread_label(f"route:{request.path}" if request.path.startswith("/api/") else None)
     if request.path in PUBLIC_PATHS:
         return None
     if request.path.startswith("/api/"):
@@ -194,7 +196,24 @@ def stats():
         "scanning":               [{"universe": k[0], "days": k[1]} for k in SCANNING],
         "universes":              list(UNIVERSES.keys()),
         "prior_backfill_running": _PRIOR_BACKFILL_RUNNING,
+        "fmp":                    _fmp_summary(),
     })
+
+
+def _fmp_summary() -> dict:
+    """FMP call counts for this worker process (insider-scanner #29): totals only, no keys or tickers. Each gunicorn
+    worker counts its own calls; the ingest runs in one of them (advisory lock), so read `pid` with the numbers."""
+    try:
+        s = fmp_meter.snapshot()
+    except Exception as e:                       # never let the meter break the status route
+        return {"error": str(e)}
+    t = s.get("today") or {}
+    keep = ("day", "total", "http_429", "retried_ok", "gave_up_after_429", "peak_per_minute", "peak_minute",
+            "by_job", "throttle")
+    return {"today": {k: t[k] for k in keep if k in t}, "rate_per_min": fmp_meter.RATE_PER_MIN,
+            "running_jobs": s.get("running_jobs"), "pid": s.get("pid"),
+            "previous_days": [{k: d.get(k) for k in ("day", "total", "http_429", "gave_up_after_429",
+                                                       "peak_per_minute")} for d in s.get("previous_days", [])]}
 
 
 @app.route("/api/results")
@@ -551,6 +570,12 @@ _INGEST_LOCK_KEY = 813_013          # Postgres advisory lock id — one ingest a
 def _run_ingest():
     """Refresh ticker→CUSIP for every universe ticker, then store each tracked manager's
     latest 13F portfolios. Already-stored filings are skipped, so daily runs are cheap."""
+    with fmp_meter.job("daily_13f_ingest"):    # FMP calls counted/throttled as a background job (#29)
+        _run_ingest_inner()
+    fmp_meter.log_running_total("after 13F ingest")
+
+
+def _run_ingest_inner():
     st = _INGEST_STATE
     if st.get("running"):
         return

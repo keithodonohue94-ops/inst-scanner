@@ -32,11 +32,21 @@ from datetime import datetime, timezone
 
 import requests
 
+import fmp_meter
+
 logger = logging.getLogger(__name__)
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 FMP_API_KEY = os.getenv("FMP_API_KEY", "")
 FMP_STABLE = "https://financialmodelingprep.com/stable"
+
+# FMP throttle for this app (insider-scanner #29). The key is shared with insider-scanner and fund-scanner (300/min
+# each by default) under FMP's 750/min, so inst-scanner takes 120/min: ≈720 in all. Its own env name, because the
+# Render env group "Osprey" is shared and FMP_RATE_PER_MIN there would change all three apps.
+try:
+    fmp_meter.RATE_PER_MIN = max(0.0, float(os.getenv("INST_FMP_RATE_PER_MIN", "120") or 120))
+except ValueError:
+    fmp_meter.RATE_PER_MIN = 120.0
 SQLITE_PATH = os.getenv("INST_SQLITE_PATH", "/tmp/inst_holdings.db")   # local/dev only
 
 _USE_PG = False
@@ -131,10 +141,12 @@ def init_tables():
 
 # ── tracked tickers (what the API returns) ────────────────────────────────────
 def _fmp(endpoint: str, params: dict):
+    """One FMP GET through fmp_meter (counted by job/route, throttled, 429 back-off + retries). None = failed
+    (non-200 after retries, network error, bad JSON): callers must retry next run, not store an empty answer."""
     if not FMP_API_KEY:
         return None
     try:
-        r = requests.get(f"{FMP_STABLE}/{endpoint}", params={**params, "apikey": FMP_API_KEY}, timeout=20)
+        r = fmp_meter.get(requests.get, f"{FMP_STABLE}/{endpoint}", {**params, "apikey": FMP_API_KEY}, timeout=20)
         return r.json() if r.status_code == 200 else None
     except Exception as e:
         logger.warning("FMP %s: %s", endpoint, e)
@@ -172,6 +184,8 @@ def refresh_cusips(tickers: list[str], max_age_days: int = 90) -> int:
     n = 0
     for t in todo:
         prof = _fmp("profile", {"symbol": t})
+        if prof is None:                       # FMP failed (429 after retries, timeout): retry next run rather than
+            continue                           # store an empty CUSIP that would stick for max_age_days
         p = prof[0] if isinstance(prof, list) and prof else {}
         cusip = (p.get("cusip") or "").strip().upper()
         with _DB() as d:
@@ -181,7 +195,7 @@ def refresh_cusips(tickers: list[str], max_age_days: int = 90) -> int:
                 (t, cusip or None, cusip[:8] or None, p.get("companyName"),
                  datetime.now(timezone.utc).isoformat()))
         n += 1
-        time.sleep(0.12)
+        time.sleep(0.12)                       # floor if the throttle is switched off (INST_FMP_RATE_PER_MIN=0)
     return n
 
 
