@@ -39,8 +39,8 @@ bypasses the CDN. Backs the Institutional Activity tab and the Radar's instituti
   fund-scanner's): one `job_runs` row per run in osprey-db with `service = 'inst-scanner'` (ok / error / `skipped` when
   the other worker holds the advisory lock), a `_startup` row per worker boot, and the cron schedule in `job_schedules`
   (written when the lazy `_startup()` starts the scheduler). osprey-markets' hourly `job_check` marks killed / missed
-  runs and emails failures (`/api/jobs/status` → `services.inst-scanner`). By hand: `13f_ingest_manual`
-  (`POST /api/ingest`), `13f_ingest_initial` (empty store). Test: `tests/job_runs_test.py`.
+  runs and emails failures (`/api/jobs/status` → `services.inst-scanner`). By hand: `daily_13f_ingest_manual`
+  (`POST /api/ingest`), `daily_13f_ingest_initial` (empty store). Test: `tests/job_runs_test.py`.
 
 ## Auth
 - `check_auth` (before_request) needs the Osprey login token on every `/api/*` route except `PUBLIC_PATHS`

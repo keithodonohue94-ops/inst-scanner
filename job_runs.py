@@ -1,8 +1,9 @@
 """Job run rows for the Osprey services other than osprey-markets (insider-scanner #82).
 
 The SAME FILE lives in fund-scanner and inst-scanner (change both). osprey-markets has its own jobs.py, which owns the
-rules: its hourly job_check reads these rows from the shared osprey-db and marks killed runs (a later `_startup` row of
-the same service) and missed fire times (from `job_schedules`), and emails failures via Resend (one per job per day).
+rules: its hourly job_check reads these rows from the shared osprey-db and marks killed runs (still 'running' with a
+heartbeat older than 30 min: the process died) and missed fire times (from `job_schedules`; a run of `<id>_manual`,
+`<id>_catchup`… counts for `<id>`), and emails failures via Resend (one per job per day).
 This module only writes:
   * `job_runs`: one row per run (service, job_id, started/finished, ok / error / skipped, n_rows, RSS start/end/peak);
     error = the job raised, returned {"status": "error"}, or logged at ERROR from its own thread (same rule as
@@ -21,6 +22,7 @@ import os
 import re
 import sys
 import threading
+import time
 from datetime import datetime, timezone
 
 log = logging.getLogger(__name__)
@@ -31,6 +33,21 @@ _pg = False
 _ready = False
 _running: dict = {}
 _lock = threading.Lock()
+_last_try = 0.0
+RETRY_S = 300            # a failed setup (DB down at boot) is retried this often, lazily, instead of never
+HEARTBEAT_S = 300        # a running job stamps heartbeat_at this often; osprey-markets calls a run whose heartbeat is
+                         # older than 30 min killed (works across gunicorn workers and forks, unlike process starts)
+
+
+def _after_fork():
+    """A forked child (gunicorn worker under --preload) has none of the parent's job threads."""
+    global _lock
+    _lock = threading.Lock()
+    _running.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork)
 
 _SECRET_RE = re.compile(r"((?:api_?key|apikey|token|access_token|key|password)=)[^&\s'\"]+|(Bearer\s+)[A-Za-z0-9._~+/=-]+",
                         re.IGNORECASE)
@@ -65,8 +82,9 @@ def _exec(sql: str, params=(), fetch: bool = False):
 def configure(service: str, connect, pg: bool) -> bool:
     """Create the tables/columns (idempotent; osprey-markets' jobs.py creates the same job_runs table). Returns
     whether tracking is on (False with no database: runs are then simply not recorded)."""
-    global SERVICE, _connect, _pg, _ready
+    global SERVICE, _connect, _pg, _ready, _last_try
     SERVICE, _connect, _pg = service, connect, pg
+    _last_try = time.monotonic()
     if connect is None:
         return False
     pk = "SERIAL PRIMARY KEY" if pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
@@ -82,7 +100,7 @@ def configure(service: str, connect, pg: bool) -> bool:
         log.warning("job_runs: table setup failed; runs won't be recorded", exc_info=True)
         return False
     for col in (f"rss_start_mb {real}", f"rss_end_mb {real}", f"rss_peak_mb {real}", "peak_shared INTEGER",
-                "mem_detail TEXT", "service TEXT"):
+                "mem_detail TEXT", "service TEXT", "heartbeat_at TEXT"):
         try:
             _exec(f"ALTER TABLE job_runs ADD COLUMN {'IF NOT EXISTS ' if pg else ''}{col}")
         except Exception:
@@ -91,10 +109,19 @@ def configure(service: str, connect, pg: bool) -> bool:
     return True
 
 
+def _ensure() -> bool:
+    """Tracking on? If setup failed (e.g. the DB was unreachable at boot), retry it at most every RETRY_S."""
+    if _ready:
+        return True
+    if _connect is None or SERVICE is None or time.monotonic() - _last_try < RETRY_S:
+        return False
+    return configure(SERVICE, _connect, _pg)
+
+
 def record_startup():
     """One row per start of a process that runs the scheduler: osprey-markets marks a run still 'running' from before
     it as killed."""
-    if not _ready:
+    if not _ensure():
         return
     try:
         t = _iso()
@@ -121,7 +148,7 @@ def _grace(job) -> int | None:
 
 def register_schedules(scheduler):
     """Store every cron job's schedule (upsert); jobs no longer scheduled here are marked active = 0."""
-    if not _ready:
+    if not _ensure():
         return
     try:
         now = _iso()
@@ -204,12 +231,22 @@ def tracked(job_id: str, fn):
 def run_tracked(job_id: str, fn, *args, **kwargs):
     """Run fn, recording one job_runs row. Never raises (like APScheduler, which would only log it)."""
     run_id = None
-    if _ready:
+    if _ensure():
         try:
-            run_id = _exec("INSERT INTO job_runs (job_id, started_at, status, service) VALUES (?, ?, ?, ?)"
-                           + (" RETURNING id" if _pg else ""), (job_id, _iso(), "running", SERVICE))
+            t = _iso()
+            run_id = _exec("INSERT INTO job_runs (job_id, started_at, status, service, heartbeat_at) VALUES (?, ?, ?, ?, ?)"
+                           + (" RETURNING id" if _pg else ""), (job_id, t, "running", SERVICE, t))
         except Exception:
             log.warning("job_runs insert failed for %s", job_id, exc_info=True)
+    stop = threading.Event()
+    if run_id is not None:
+        def beat():
+            while not stop.wait(HEARTBEAT_S):
+                try:
+                    _exec("UPDATE job_runs SET heartbeat_at = ? WHERE id = ? AND status = 'running'", (_iso(), run_id))
+                except Exception:
+                    log.debug("job_runs heartbeat failed", exc_info=True)
+        threading.Thread(target=beat, name=f"job-heartbeat-{job_id}", daemon=True).start()
     key = f"{job_id}#{run_id}#{threading.get_ident()}"
     with _lock:
         alone = not _running
@@ -227,6 +264,7 @@ def run_tracked(job_id: str, fn, *args, **kwargs):
         err, exc_info = f"{type(e).__name__}: {e}", sys.exc_info()
     finally:
         root.removeHandler(h)
+        stop.set()
     if exc_info:
         log.error("job %s raised", job_id, exc_info=exc_info)
     status = "ok"
@@ -246,7 +284,8 @@ def run_tracked(job_id: str, fn, *args, **kwargs):
     if run_id is not None:
         try:
             _exec("UPDATE job_runs SET finished_at = ?, status = ?, error = ?, n_rows = ?, rss_start_mb = ?, rss_end_mb = ?, "
-                  "rss_peak_mb = ?, peak_shared = ?, mem_detail = ? WHERE id = ?",
+                  "rss_peak_mb = ?, peak_shared = ?, mem_detail = ? WHERE id = ?",   # also over a premature 'killed'
+
                   (_iso(), status, (err or None) and err[:2000], _rows_from(result), rss0, rss1, peak,
                    0 if me.get("exclusive") else 1, json.dumps({"pid": os.getpid()}), run_id))
         except Exception:

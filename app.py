@@ -52,7 +52,7 @@ CORS(app)
 # that can run the scheduler, so each records its start when it boots.
 def _job_db():
     if holdings._USE_PG:
-        return holdings.psycopg2.connect(holdings.DATABASE_URL)
+        return holdings.psycopg2.connect(holdings.DATABASE_URL, connect_timeout=10)   # never hang a worker's boot
     import sqlite3
     return sqlite3.connect(holdings.SQLITE_PATH)
 
@@ -642,7 +642,7 @@ def _run_ingest_inner():
 def ingest_start():
     if _INGEST_STATE.get("running"):
         return jsonify({"status": "already running"})
-    threading.Thread(target=job_runs.tracked("13f_ingest_manual", _run_ingest), daemon=True).start()
+    threading.Thread(target=job_runs.tracked("daily_13f_ingest_manual", _run_ingest), daemon=True).start()
     return jsonify({"status": "started"})
 
 
@@ -716,7 +716,7 @@ def _startup():
         holdings.init_tables()
         if not holdings.store_status().get("filings"):
             logger.info("13F store empty — starting initial ingest")
-            threading.Thread(target=job_runs.tracked("13f_ingest_initial", _run_ingest), daemon=True).start()
+            threading.Thread(target=job_runs.tracked("daily_13f_ingest_initial", _run_ingest), daemon=True).start()
     except Exception as e:
         logger.warning("13F store init: %s", e)
 
