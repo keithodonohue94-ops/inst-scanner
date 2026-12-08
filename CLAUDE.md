@@ -41,6 +41,8 @@ bypasses the CDN. Backs the Institutional Activity tab and the Radar's instituti
   (written when the lazy `_startup()` starts the scheduler). osprey-markets' hourly `job_check` marks killed / missed
   runs and emails failures (`/api/jobs/status` → `services.inst-scanner`). By hand: `daily_13f_ingest_manual`
   (`POST /api/ingest`), `daily_13f_ingest_initial` (empty store). Test: `tests/job_runs_test.py`.
+  The scheduler only starts on a worker's first request, so if no request reaches inst-scanner after a deploy before
+  10:10 / 23:10 UTC, `daily_13f_ingest` is reported missed (a true signal: it didn't run).
 
 ## Auth
 - `check_auth` (before_request) needs the Osprey login token on every `/api/*` route except `PUBLIC_PATHS`
