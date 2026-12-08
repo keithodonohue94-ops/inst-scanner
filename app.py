@@ -29,6 +29,7 @@ import scanner
 import db
 import holdings
 import fmp_meter
+import job_runs   # insider-scanner #82: one job_runs row per scheduled run (shared osprey-db)
 
 # Mutable universe registry — starts from scanner.py defaults, then
 # custom universes loaded from DB (and synced from the frontend) are merged in.
@@ -43,6 +44,21 @@ logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
 CORS(app)
+
+
+# ── Job tracking (insider-scanner #82) ────────────────────────────────────────
+# Runs, process starts and schedules go to job_runs / job_schedules in osprey-db (SQLite locally), where
+# osprey-markets' hourly job_check marks killed / missed runs and emails failures. Each gunicorn worker is a process
+# that can run the scheduler, so each records its start when it boots.
+def _job_db():
+    if holdings._USE_PG:
+        return holdings.psycopg2.connect(holdings.DATABASE_URL, connect_timeout=10)   # never hang a worker's boot
+    import sqlite3
+    return sqlite3.connect(holdings.SQLITE_PATH)
+
+
+if job_runs.configure("inst-scanner", _job_db, holdings._USE_PG):
+    job_runs.record_startup()
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
 _OSPREY_SECRET   = os.environ.get("OSPREY_SECRET",   "osprey-secret-change-me")
@@ -572,14 +588,15 @@ def _run_ingest():
     """Refresh ticker→CUSIP for every universe ticker, then store each tracked manager's
     latest 13F portfolios. Already-stored filings are skipped, so daily runs are cheap."""
     with fmp_meter.job("daily_13f_ingest"):    # FMP calls counted/throttled as a background job (#29)
-        _run_ingest_inner()
+        res = _run_ingest_inner()
     fmp_meter.log_running_total("after 13F ingest")
+    return res          # {"status": "skipped"} when another worker holds the ingest (job_runs, #82)
 
 
 def _run_ingest_inner():
     st = _INGEST_STATE
     if st.get("running"):
-        return
+        return {"status": "skipped", "reason": "an ingest is already running in this worker"}
     lock_conn = None
     if holdings._USE_PG:
         import psycopg2
@@ -589,7 +606,7 @@ def _run_ingest_inner():
         if not cur.fetchone()[0]:
             logger.info("13F ingest already running in another worker — skipping")
             lock_conn.close()
-            return
+            return {"status": "skipped", "reason": "an ingest is already running in another worker"}
     st.clear()
     st.update(running=True, started_at=_now(), managers=[])
     try:
@@ -625,7 +642,7 @@ def _run_ingest_inner():
 def ingest_start():
     if _INGEST_STATE.get("running"):
         return jsonify({"status": "already running"})
-    threading.Thread(target=_run_ingest, daemon=True).start()
+    threading.Thread(target=job_runs.tracked("daily_13f_ingest_manual", _run_ingest), daemon=True).start()
     return jsonify({"status": "started"})
 
 
@@ -699,7 +716,7 @@ def _startup():
         holdings.init_tables()
         if not holdings.store_status().get("filings"):
             logger.info("13F store empty — starting initial ingest")
-            threading.Thread(target=_run_ingest, daemon=True).start()
+            threading.Thread(target=job_runs.tracked("daily_13f_ingest_initial", _run_ingest), daemon=True).start()
     except Exception as e:
         logger.warning("13F store init: %s", e)
 
@@ -708,7 +725,9 @@ def _startup():
     #    managers file late in the afternoon — are in that evening). Only new filings are downloaded;
     #    an advisory lock stops the second gunicorn worker running it twice.
     scheduler = BackgroundScheduler(timezone="UTC")
-    scheduler.add_job(_run_ingest, "cron", hour="10,23", minute=0, id="daily_13f_ingest", replace_existing=True)
+    scheduler.add_job(job_runs.tracked("daily_13f_ingest", _run_ingest), "cron", hour="10,23", minute=0,
+                      id="daily_13f_ingest", replace_existing=True)
+    job_runs.register_schedules(scheduler)      # osprey-markets works out missed runs from these (#82)
     scheduler.start()
     logger.info("Scheduler started — 13F ingest at 10:00 and 23:00 UTC")
 

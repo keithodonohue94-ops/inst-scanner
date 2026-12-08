@@ -35,6 +35,14 @@ bypasses the CDN. Backs the Institutional Activity tab and the Radar's instituti
 - `daily_13f_ingest`: **10:00 and 23:00 UTC** (5–6am and 6–7pm ET). Only new filings are downloaded; an advisory lock
   stops the second worker running it twice. Merging to main redeploys and kills a running ingest, so avoid merging in
   the hour after those times as well as the windows in the builder's prompt.
+- Tracking (insider-scanner #82): the ingest is wrapped by `job_runs.tracked` (`job_runs.py`, the SAME file as
+  fund-scanner's): one `job_runs` row per run in osprey-db with `service = 'inst-scanner'` (ok / error / `skipped` when
+  the other worker holds the advisory lock), a `_startup` row per worker boot, and the cron schedule in `job_schedules`
+  (written when the lazy `_startup()` starts the scheduler). osprey-markets' hourly `job_check` marks killed / missed
+  runs and emails failures (`/api/jobs/status` → `services.inst-scanner`). By hand: `daily_13f_ingest_manual`
+  (`POST /api/ingest`), `daily_13f_ingest_initial` (empty store). Test: `tests/job_runs_test.py`.
+  The scheduler only starts on a worker's first request, so if no request reaches inst-scanner after a deploy before
+  10:10 / 23:10 UTC, `daily_13f_ingest` is reported missed (a true signal: it didn't run).
 
 ## Auth
 - `check_auth` (before_request) needs the Osprey login token on every `/api/*` route except `PUBLIC_PATHS`
