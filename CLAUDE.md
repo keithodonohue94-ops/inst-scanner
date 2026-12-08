@@ -23,7 +23,8 @@ bypasses the CDN. Backs the Institutional Activity tab and the Radar's instituti
   error type is logged, never the URL with the key); callers retry next run instead of storing an empty answer, and
   stop after 5 failures in a row so a 429 storm can't stall the SEC ingest. Empty-CUSIP rows are re-checked after 7
   days. S&P 500 / Nasdaq 100 constituents are cached 24 h per worker. Counts: `GET /api/stats` → `fmp` (public like
-  the rest of /api/stats; totals for the worker that answered, `pid`; no keys or tickers).
+  the rest of /api/stats; totals for the worker that answered, `pid`; no keys or tickers). Each worker's daily totals are persisted to
+  `fmp_daily` (`fmp_meter.persist_to` in app.py; summed on osprey-markets `/api/jobs/status` → `fmp.history`; #29, Dec 8 2026).
 - `scanner.py` — the older per-universe EDGAR scan (`/api/results`, `/api/scan`, `/api/poll`, backfills). SEC requests
   go through `_sec_get` with `SEC_USER_AGENT` and a 0.5 s delay.
 - `db.py` — Postgres (osprey-db via `DATABASE_URL`) for the scan cache and custom universes; no DB when it's unset.
