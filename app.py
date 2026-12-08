@@ -59,6 +59,8 @@ def _job_db():
 
 if job_runs.configure("inst-scanner", _job_db, holdings._USE_PG):
     job_runs.record_startup()
+# #29: daily FMP totals per worker go to fmp_daily, so they survive deploys (read on osprey-markets /api/jobs/status)
+fmp_meter.persist_to("inst-scanner", _job_db, holdings._USE_PG)
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
 _OSPREY_SECRET   = os.environ.get("OSPREY_SECRET",   "osprey-secret-change-me")
