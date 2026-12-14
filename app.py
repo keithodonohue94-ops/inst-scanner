@@ -215,7 +215,17 @@ def stats():
         "universes":              list(UNIVERSES.keys()),
         "prior_backfill_running": _PRIOR_BACKFILL_RUNNING,
         "fmp":                    _fmp_summary(),
+        "store":                  _store_sizes(),
     })
+
+
+def _store_sizes() -> dict:
+    """13F store size per quarter (insider-scanner #122): counts and MB only, public so agents can size the
+    never-pruned store (no tickers, managers or holdings)."""
+    try:
+        return holdings.store_sizes()
+    except Exception as e:                       # empty store / no DB: never break the status route
+        return {"error": type(e).__name__}
 
 
 def _fmp_summary() -> dict:

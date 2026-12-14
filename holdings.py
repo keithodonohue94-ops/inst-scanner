@@ -79,7 +79,8 @@ _QUANT_NAMES = re.compile(r"renaissance|two sigma|d\.?\s?e\.? shaw|aqr|citadel|m
                           r"jane street|susquehanna|hudson river|virtu|point72|balyasny|"
                           r"qube|cubist|man group|winton|de shaw", re.I)
 
-QUARTERS_TO_KEEP = 3          # latest + two prior quarters per manager
+QUARTERS_TO_KEEP = 3          # quarters per manager the ingest fetches and holdings_view reads (latest + two prior).
+                              # Never a deletion limit: every ingested 13F is kept (insider-scanner #122)
 
 
 # ── tiny DB layer (Postgres in production, SQLite for local tests) ─────────────
@@ -507,13 +508,8 @@ def ingest_filer(display_name: str, cik: int, sec_get, info_table_xml, submissio
                      p["title"][:60], p["shares"], p["value"]) for p in pos])
         stats["new_filings"] += 1
         stats["positions"] += len(pos)
-    # keep only the latest N quarters per manager
-    with _DB() as d:
-        old = [r[0] for r in d.q("""SELECT accession FROM inst_filings WHERE cik = %s
-                                    ORDER BY period_end DESC""", (cik,)).fetchall()][quarters:]
-        for acc in old:
-            d.q("DELETE FROM inst_positions WHERE accession = %s", (acc,))
-            d.q("DELETE FROM inst_filings WHERE accession = %s", (acc,))
+    # Every ingested quarter is kept (insider-scanner #122: the 13F studies and active-manager flows need the history;
+    # until Dec 2026 this pruned each manager to its latest 3 quarters). Readers pick their quarters themselves.
     return stats
 
 
@@ -577,6 +573,26 @@ def issuer_cusips(pattern: str) -> list[dict]:
              "ticker": mapped.get(r[0]), "norm": _norm_issuer(r[1])} for r in rows]
 
 
+def window_filings(filings: list, period: str | None = None, n: int = QUARTERS_TO_KEEP) -> list:
+    """The filings holdings_view reads (#122), from rows ordered by cik, period_end DESC: per manager its newest `n`
+    filings, plus the filing for `period` and the `n` − 1 before it. For "latest" and the newest quarter this is exactly
+    what the view read when the store held only the newest 3 quarters (the default period and the Radar don't drift as
+    history accumulates). An older requested quarter now gets its real prior quarter (with the pruned store the
+    oldest quarter showed "New filer" for everyone). Positions loaded stay bounded by ~2 × n quarters."""
+    by: dict = {}
+    for f in filings:
+        by.setdefault(f[1], []).append(f)
+    out = []
+    for fl in by.values():
+        keep = set(range(min(n, len(fl))))
+        if period:
+            idx = next((i for i, f in enumerate(fl) if f[4] == period), None)
+            if idx is not None:
+                keep |= set(range(idx, min(idx + n, len(fl))))
+        out += [fl[i] for i in sorted(keep)]
+    return out
+
+
 def holdings_view(tickers: set[str], period: str | None = None) -> list[dict]:
     """One row per (manager, ticker) in the manager's filing for `period` (or its latest stored
     quarter when no period is given), with the change against that manager's previous stored
@@ -586,29 +602,34 @@ def holdings_view(tickers: set[str], period: str | None = None) -> list[dict]:
               if r[0] in tickers]
         tmap = {c8: t for t, c8, _ in tc}
         names = {t: (n or "") for t, _, n in tc}
-        filings = d.q("""SELECT accession, cik, filer, period_end, period, filed_date, total_value,
-                                n_positions, top10_pct, tier FROM inst_filings ORDER BY cik, period_end DESC""").fetchall()
+        filings = window_filings(d.q("""SELECT accession, cik, filer, period_end, period, filed_date, total_value,
+                                n_positions, top10_pct, tier FROM inst_filings ORDER BY cik, period_end DESC""").fetchall(),
+                                 period)
         by_cik: dict[int, list] = {}
         for f in filings:
             by_cik.setdefault(f[1], []).append(f)
-        if not tmap:
+        if not tmap or not filings:
             return []
+        accs = tuple(f[0] for f in filings)              # #122: positions of the window's filings only
+        amarks = ",".join(["%s"] * len(accs))
         all_mapped = {r[0] for r in d.q("SELECT cusip8 FROM ticker_cusip WHERE cusip8 IS NOT NULL").fetchall()}
         marks = ",".join(["%s"] * len(tmap))
         issuer_of = {c8: iss for c8, iss in d.q(f"""SELECT cusip8, MAX(issuer) FROM inst_positions
-                                                     WHERE cusip8 IN ({marks}) GROUP BY cusip8""", tuple(tmap.keys())).fetchall()}
+                                                     WHERE cusip8 IN ({marks}) AND accession IN ({amarks})
+                                                     GROUP BY cusip8""", tuple(tmap.keys()) + accs).fetchall()}
         # candidate old CUSIPs: same normalised issuer name, not mapped to any ticker
         iss_names = {_norm_issuer(n) for n in issuer_of.values() if n}
         cand, cand_title = {}, {}
         if iss_names:
-            for c8, iss, ttl in d.q("""SELECT cusip8, MAX(issuer), MAX(title) FROM inst_positions WHERE cusip8 IS NOT NULL
-                                       GROUP BY cusip8""").fetchall():
+            for c8, iss, ttl in d.q(f"""SELECT cusip8, MAX(issuer), MAX(title) FROM inst_positions
+                                        WHERE cusip8 IS NOT NULL AND accession IN ({amarks})
+                                        GROUP BY cusip8""", accs).fetchall():
                 if c8 not in all_mapped and _norm_issuer(iss) in iss_names:
                     cand[c8], cand_title[c8] = iss, ttl
         keys = tuple(tmap.keys()) + tuple(cand.keys())
         marks = ",".join(["%s"] * len(keys))
         pos = d.q(f"""SELECT accession, cusip8, shares, value FROM inst_positions
-                      WHERE cusip8 IN ({marks})""", keys).fetchall()
+                      WHERE cusip8 IN ({marks}) AND accession IN ({amarks})""", keys + accs).fetchall()
         split_rows = d.q("SELECT ticker, split_date, numerator, denominator FROM ticker_splits").fetchall()
     splits: dict[str, list] = {}
     for t, dt, num, den in split_rows:
@@ -688,12 +709,37 @@ def holdings_view(tickers: set[str], period: str | None = None) -> list[dict]:
     return out
 
 
+def store_sizes() -> dict:
+    """Counts only, for the public /api/stats (#122: agents size the never-pruned store without a login): parsed
+    positions and filings per quarter (from inst_filings, no scan of inst_positions) and the table's size on disk."""
+    with _DB() as d:
+        per = d.q("""SELECT period, COUNT(*), SUM(n_positions), MAX(period_end) FROM inst_filings
+                     GROUP BY period ORDER BY MAX(period_end)""").fetchall()
+        mb = None
+        if _USE_PG:
+            try:
+                mb = round(d.q("SELECT pg_total_relation_size('inst_positions')").fetchone()[0] / 1e6, 1)
+            except Exception:
+                mb = None
+    return {"filings_by_period": {r[0]: r[1] for r in per}, "positions_by_period": {r[0]: r[2] for r in per},
+            "positions_mb": mb}
+
+
 def store_status() -> dict:
     with _DB() as d:
         f = d.q("SELECT COUNT(*), COUNT(DISTINCT cik), MAX(period_end), MAX(filed_date) FROM inst_filings").fetchone()
         p = d.q("SELECT COUNT(*) FROM inst_positions").fetchone()
         c = d.q("SELECT COUNT(*), COUNT(cusip8) FROM ticker_cusip").fetchone()
-        per = d.q("SELECT period, COUNT(*) FROM inst_filings GROUP BY period ORDER BY period").fetchall()
+        per = d.q("""SELECT period, COUNT(*), SUM(n_positions), MAX(period_end) FROM inst_filings
+                     GROUP BY period ORDER BY MAX(period_end)""").fetchall()
+        mb = None
+        if _USE_PG:          # #122: the store grows by a quarter per season now (never pruned)
+            try:
+                mb = round(d.q("SELECT pg_total_relation_size('inst_positions')").fetchone()[0] / 1e6, 1)
+            except Exception:
+                mb = None
     return {"filings": f[0], "managers": f[1], "latest_period_end": f[2], "latest_filed": f[3],
             "positions": p[0], "tickers_mapped": c[1], "tickers_checked": c[0],
-            "filings_by_period": {r[0]: r[1] for r in per}}
+            "filings_by_period": {r[0]: r[1] for r in per},
+            "positions_by_period": {r[0]: r[2] for r in per},      # parsed positions per quarter (n_positions)
+            "positions_mb": mb}

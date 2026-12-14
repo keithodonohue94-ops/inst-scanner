@@ -13,6 +13,14 @@ bypasses the CDN. Backs the Institutional Activity tab and the Radar's instituti
 - `holdings.py` — the full-portfolio 13F store: every tracked manager's whole 13F per quarter (`inst_filings`,
   `inst_positions`), CUSIP↔ticker map (`ticker_cusip`), quarter-over-quarter changes, manager tiers, corporate actions
   (splits, CUSIP changes, merger flag, filings reported in thousands). `GET /api/holdings` is what the tab and Radar read.
+  History (insider-scanner #122, Dec 14 2026): every ingested 13F is **kept** (the ingest used to prune each manager to
+  its latest 3 quarters). `QUARTERS_TO_KEEP` (3) now only sets how many quarters the ingest fetches and what
+  `holdings_view` reads: `window_filings()` = per manager its newest 3 filings, plus the requested `period` and the 2
+  before it. "Latest" and the default period (what the Radar reads) give the same answer as the old pruned store; an
+  older requested quarter now gets its real prior quarter instead of "New filer"; positions loaded stay bounded. Store
+  size per quarter (counts only): public `GET /api/stats` → `store` (`filings_by_period`, `positions_by_period` =
+  parsed positions, `positions_mb` on Postgres), so agents can size it without a login.
+  Test: `tests/keep_history_test.py`.
   It has its own SEC getter (`sec_get`) and uses `FMP_API_KEY` (FMP profile, splits, index constituents) for the
   CUSIP map — that key is shared with the other two services under FMP's 750 calls/min limit.
 - `fmp_meter.py` — the **same file** as in insider-scanner and fund-scanner (change all three; insider-scanner #29).
