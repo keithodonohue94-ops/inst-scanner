@@ -16,8 +16,10 @@ bypasses the CDN. Backs the Institutional Activity tab and the Radar's instituti
   History (insider-scanner #122, Dec 14 2026): every ingested 13F is **kept** (the ingest used to prune each manager to
   its latest 3 quarters). `QUARTERS_TO_KEEP` (3) now only sets how many quarters the ingest fetches and what
   `holdings_view` reads: `window_filings()` = per manager its newest 3 filings, plus the requested `period` and the 2
-  before it, so answers don't drift as history accumulates and the positions loaded stay bounded. Store size per
-  quarter: `/api/holdings` → `store.positions_by_period` (parsed positions) and `store.positions_mb` (Postgres).
+  before it. "Latest" and the default period (what the Radar reads) give the same answer as the old pruned store; an
+  older requested quarter now gets its real prior quarter instead of "New filer"; positions loaded stay bounded. Store
+  size per quarter (counts only): public `GET /api/stats` → `store` (`filings_by_period`, `positions_by_period` =
+  parsed positions, `positions_mb` on Postgres), so agents can size it without a login.
   Test: `tests/keep_history_test.py`.
   It has its own SEC getter (`sec_get`) and uses `FMP_API_KEY` (FMP profile, splits, index constituents) for the
   CUSIP map — that key is shared with the other two services under FMP's 750 calls/min limit.

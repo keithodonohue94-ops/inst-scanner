@@ -78,6 +78,12 @@ assert H.default_period(p5) == H.default_period(p3) == "Q3 2026"
 for per in (None, "Q3 2026", "Q2 2026"):
     a, b = view(five, per), view(three, per)
     assert a and a == b, (per, len(a), len(b))
+# the oldest of the newest 3 quarters: the full store now has its real prior quarter (the pruned one had none)
+q1_5 = [json.loads(r) for r in view(five, "Q1 2026")]
+q1_3 = [json.loads(r) for r in view(three, "Q1 2026")]
+assert {r["change"] for r in q1_3 if r["cik"] != 203} == {"New filer"}            # 203's oldest stored is Q4 2025
+assert "New filer" not in {r["change"] for r in q1_5} and {r["prev_period"] for r in q1_5} == {"Q4 2025"}
+assert [r for r in q1_5 if r["cik"] == 203] == [r for r in q1_3 if r["cik"] == 203]
 xom = [json.loads(r) for r in view(five, "Q3 2026") if json.loads(r)["ticker"] == "XOM"]
 assert xom and {r["change"] for r in xom} == {"Unchanged"}, [r["change"] for r in xom]      # CUSIP link still works
 # an older quarter only the full store holds: answered from that quarter and the one before it
@@ -122,4 +128,7 @@ assert "DELETE FROM inst_positions" not in src and "DELETE FROM inst_filings" no
 # 4. store status reports positions per quarter (sizing, #122)
 s = H.store_status()
 assert s["positions_by_period"]["Q3 2025"] == 3 * 3 + 1 and s["positions_mb"] is None, s
+z = H.store_sizes()
+assert z["positions_by_period"] == s["positions_by_period"] and z["filings_by_period"]["Q3 2026"] == 3, z
+assert set(z) == {"filings_by_period", "positions_by_period", "positions_mb"}          # counts only (public route)
 print("KEEP HISTORY OK")

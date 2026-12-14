@@ -575,10 +575,10 @@ def issuer_cusips(pattern: str) -> list[dict]:
 
 def window_filings(filings: list, period: str | None = None, n: int = QUARTERS_TO_KEEP) -> list:
     """The filings holdings_view reads (#122), from rows ordered by cik, period_end DESC: per manager its newest `n`
-    filings, plus — when `period` is older than those — the filing for `period` and the `n` − 1 before it. With every
-    quarter now kept, this is exactly what the view read when the store held only the newest 3 quarters, so the
-    answer (changes, CUSIP links, value scaling) doesn't drift as history accumulates, and the positions loaded stay
-    bounded by ~2 × n quarters however many are stored."""
+    filings, plus the filing for `period` and the `n` − 1 before it. For "latest" and the newest quarter this is exactly
+    what the view read when the store held only the newest 3 quarters (the default period and the Radar don't drift as
+    history accumulates). An older requested quarter now gets its real prior quarter (with the pruned store the
+    oldest quarter showed "New filer" for everyone). Positions loaded stay bounded by ~2 × n quarters."""
     by: dict = {}
     for f in filings:
         by.setdefault(f[1], []).append(f)
@@ -707,6 +707,22 @@ def holdings_view(tickers: set[str], period: str | None = None) -> list[dict]:
         if r["ticker"] in flags:
             r["corp_action"] = flags[r["ticker"]]
     return out
+
+
+def store_sizes() -> dict:
+    """Counts only, for the public /api/stats (#122: agents size the never-pruned store without a login): parsed
+    positions and filings per quarter (from inst_filings, no scan of inst_positions) and the table's size on disk."""
+    with _DB() as d:
+        per = d.q("""SELECT period, COUNT(*), SUM(n_positions), MAX(period_end) FROM inst_filings
+                     GROUP BY period ORDER BY MAX(period_end)""").fetchall()
+        mb = None
+        if _USE_PG:
+            try:
+                mb = round(d.q("SELECT pg_total_relation_size('inst_positions')").fetchone()[0] / 1e6, 1)
+            except Exception:
+                mb = None
+    return {"filings_by_period": {r[0]: r[1] for r in per}, "positions_by_period": {r[0]: r[2] for r in per},
+            "positions_mb": mb}
 
 
 def store_status() -> dict:
