@@ -76,6 +76,33 @@ _VALID_TOKEN = _make_token(_OSPREY_PASSWORD)
 # The old debug routes (db-check, reset-baseline, verify-ciks, test-institution) need the token since insider-scanner #44.
 PUBLIC_PATHS = frozenset({"/api/health", "/api/version", "/api/stats"})
 
+# Read-only agent key (insider-scanner #33; here since #159 item 6, Dec 22 2026): env AGENT_READ_KEY, accepted ONLY for
+# GET on this allowlist, so agents can judge the Institutional screen on real data. Any other method or path with that
+# key -> 403 (not 401). Unset / shorter than 16 characters never matches. Revoke by deleting the env var.
+AGENT_READ_PATHS = frozenset({
+    "/api/holdings",     # what the Institutional tab and the Radar read: a DB read (with the agent key, never an FMP call)
+    "/api/ingest",       # GET only: the ingest state and store counts (POST starts an ingest: refused)
+})
+_AGENT_KEY_MIN_LEN = 16
+
+
+def _agent_read_key() -> str:
+    return os.environ.get("AGENT_READ_KEY", "").strip()
+
+
+def _is_agent_key(tok: str) -> bool:
+    key = _agent_read_key()
+    return len(key) >= _AGENT_KEY_MIN_LEN and hmac.compare_digest(tok.encode(), key.encode())
+
+
+def _agent_only() -> bool:
+    """The caller holds the read-only agent key, not Keith's login token: routes that could call FMP serve stored data."""
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        return False
+    tok = auth[7:]
+    return not hmac.compare_digest(tok.encode(), _VALID_TOKEN.encode()) and _is_agent_key(tok)
+
 
 @app.before_request
 def check_auth():
@@ -88,8 +115,14 @@ def check_auth():
         auth = request.headers.get("Authorization", "")
         if not auth.startswith("Bearer "):
             return jsonify({"error": "Unauthorized"}), 401
-        if not hmac.compare_digest(auth[7:], _VALID_TOKEN):
-            return jsonify({"error": "Unauthorized"}), 401
+        tok = auth[7:]
+        if hmac.compare_digest(tok.encode(), _VALID_TOKEN.encode()):
+            return None
+        if _is_agent_key(tok):
+            if request.method in ("GET", "HEAD") and request.path in AGENT_READ_PATHS:
+                return None
+            return jsonify({"error": "Forbidden: read-only agent key"}), 403
+        return jsonify({"error": "Unauthorized"}), 401
     return None
 
 # ── Scan state ────────────────────────────────────────────────────────────────
@@ -673,7 +706,7 @@ def holdings_api():
     its change vs that manager's prior quarter, portfolio weight and manager tier."""
     universe = request.args.get("universe", "all") or "all"
     try:
-        unis = holdings.universe_tickers(UNIVERSES)
+        unis = holdings.universe_tickers(UNIVERSES, fetch=not _agent_only())   # the agent key never starts an FMP call
         tickers = set(unis.get(universe, [])) if universe != "all" else {t for v in unis.values() for t in v}
         periods = holdings.available_periods()
         period = request.args.get("period") or holdings.default_period(periods)

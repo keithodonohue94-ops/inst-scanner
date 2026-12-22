@@ -178,9 +178,9 @@ def _constituents(ep: str):
     return syms
 
 
-def universe_tickers(base_universes: dict) -> dict:
+def universe_tickers(base_universes: dict, fetch: bool = True) -> dict:
     """{universe_key: [tickers]} — shared DB universes + scanner defaults + live S&P 500 /
-    Nasdaq 100 constituents from FMP."""
+    Nasdaq 100 constituents from FMP (fetch=False: never calls FMP, only a list already cached, of any age)."""
     out = {k: list(v) for k, v in base_universes.items()}
     try:
         with _DB() as d:
@@ -190,7 +190,7 @@ def universe_tickers(base_universes: dict) -> dict:
         logger.debug("universes table: %s", e)
     for key, ep in (("sp500", "sp500-constituent"), ("ndx100", "nasdaq-constituent")):
         if not out.get(key):
-            syms = _constituents(ep)
+            syms = _constituents(ep) if fetch else (_CONSTITUENTS.get(ep) or (0, []))[1]
             if syms:
                 out[key] = syms
     return {k: sorted({t.upper() for t in v if t}) for k, v in out.items()}
