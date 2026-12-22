@@ -59,7 +59,11 @@ bypasses the CDN. Backs the Institutional Activity tab and the Radar's instituti
   (`db-check`, `reset-baseline` — a POST that deletes rows —, `verify-ciks`, `test-institution`) need the token since
   insider-scanner #44. Don't add to the public list without a reason in the PR.
 - Secrets (`OSPREY_PASSWORD`, `OSPREY_SECRET`, `DATABASE_URL`, `FMP_API_KEY`, `SEC_USER_AGENT`) live in Render env vars
-  (env group "Osprey") only. The read-only agent key (#33) is not implemented here yet.
+  (env group "Osprey") only.
+- Read-only agent key (insider-scanner #33 / #159 item 6, Dec 22 2026): `AGENT_READ_KEY` (same env var as the other two
+  services), accepted ONLY for GET on `AGENT_READ_PATHS` = `/api/holdings` (with the agent key `universe_tickers(fetch=False)`:
+  never an FMP constituents call, only stored / cached lists) and `/api/ingest` (status). Any other method or path with
+  the key → 403; unset or shorter than 16 characters never matches. Test: `tests/auth_routes_test.py`.
 
 ## Deploy check
 - `GET /api/version` (public, `no-store`) returns `{service, commit, started_at}`: `commit` = Render's
