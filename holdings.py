@@ -180,7 +180,7 @@ def _constituents(ep: str):
 
 def universe_tickers(base_universes: dict, fetch: bool = True) -> dict:
     """{universe_key: [tickers]} — shared DB universes + scanner defaults + live S&P 500 /
-    Nasdaq 100 constituents from FMP (fetch=False: never calls FMP, only a fresh cached list)."""
+    Nasdaq 100 constituents from FMP (fetch=False: never calls FMP, only a list already cached, of any age)."""
     out = {k: list(v) for k, v in base_universes.items()}
     try:
         with _DB() as d:
